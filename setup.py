@@ -4,7 +4,7 @@ from setuptools import setup
 
 setup(
     name='snek',
-    version='0.2.1',
+    version='0.2.2',
     description='A minimalistic dependency manager for rapid prototyping, e.g. of data science pipelines or other declarative workflows',
     author='Nicolai Waniek',
     author_email='n@rochus.net',

@@ -31,7 +31,7 @@ import inspect
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, Future
 
-__version__ = '0.2.1'
+__version__ = '0.2.2'
 
 try:
     import orjson
@@ -270,6 +270,8 @@ class DependencyManager:
 
 
     def _retrieve_from_cache(self, node, use_cache:bool, verbose:bool, indent: str):
+        # this function must not return None except if there is no value for the
+        # node in the cache.
         if node.unique_id in self.cache:
             if verbose:
                 print(f"{indent}Using memory-cached '{node.name} ({node.unique_id})'")
@@ -290,7 +292,8 @@ class DependencyManager:
         if verbose:
             print(f"{indent}Resolving '{node.name} ({node.unique_id})'")
 
-        if result := self._retrieve_from_cache(node, use_cache, verbose, indent):
+        result = self._retrieve_from_cache(node, use_cache, verbose, indent)
+        if result is not None:
             return result
 
         resolved_deps = []
@@ -371,7 +374,7 @@ class DependencyManager:
         def make_wrapper(n, resolved_deps):
             def wrapper():
                 deps = [f.result() if isinstance(f, Future) else f for f in resolved_deps]
-                result = _run_task(n.func, deps, n.params)
+                result = _run_task(n.func, deps, n.params.copy())
                 self.cache[n.unique_id] = result
                 if use_cache and n.cacheable and n.serializer:
                     n.serializer(result, n.name, n.unique_id)
