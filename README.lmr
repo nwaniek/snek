@@ -374,11 +374,11 @@ if it applies in your case or not.
 
 ## Installation and Hackability
 
-One of the main goals of `snek` is to be as minimal as possible. In fact, with <
-400 lines of python code, snek is probably as short as it gets. You might not
-even want to install it as a package and just throw [snek.py]@(file::snek.py)
-into your project source folder, extend it, change it around, automate other
-things. 
+One of the main goals of `snek` is to be as minimal as possible. In fact, snek
+is probably as short as it gets despite trying to capture some nasty issues
+regarding ordering of parameters, etc.. You might not even want to install it as
+a package and just throw [snek.py]@(file::snek.py) into your project source
+folder, extend it, change it around, automate other things. 
 
 If you want to install it properly, say into a virtual environment, then you
 can use pip:
