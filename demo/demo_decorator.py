@@ -30,16 +30,14 @@ class Configuration:
     config_b: BConfig = field(default_factory=lambda: BConfig())
 
 
-def _serialize(obj, name: str, unique_id: str):
-    fpath = Path('cache') / (name + "_" + unique_id + ".npz")
-    dataclass_to_npz(obj, fpath)
+def _serialize(obj, path: Path):
+    dataclass_to_npz(obj, path)
 
 
 @classmethod
-def _deserialize(cls, name: str, unique_id: str):
-    fpath = Path('cache') / (name + "_" + unique_id + ".npz")
-    if fpath.exists():
-        return npz_to_dataclass(cls, fpath)
+def _deserialize(cls, path: Path):
+    if path.exists():
+        return npz_to_dataclass(cls, path)
     return None
 
 def _augment_cls(cls):

@@ -23,123 +23,267 @@
 # SOFTWARE.
 #
 
-from typing import List, Dict, Optional, Literal, Callable, Any, get_type_hints
+"""snek.py - A dependency manager for Python pipelines.
+
+Concurrency notes:
+- self.cache dict mutations from worker threads rely on CPython's GIL for
+  per-operation atomicity of dict reads/writes. This is safe for threads but
+  NOT for processes.
+- The parallel executor (resolve_parallel) is deadlock-free: tasks are submitted
+  in topological order, and ThreadPoolExecutor dispatches FIFO. The oldest
+  in-flight task always has satisfied dependencies, though blocked workers may
+  park threads on deep dependency chains.
+- Moving to ProcessPoolExecutor would invalidate GIL-based safety. The cache
+  dict would need shared or persistent storage, and introduces single-writer
+  concerns for any sidecar database.
+- self.cache grows unbounded for long pipelines; add eviction only if needed.
+"""
+
+from typing import List, Dict, Optional, Literal, Callable, Any, get_type_hints, get_origin, get_args
 from pathlib import Path
 from dataclasses import dataclass, is_dataclass
 from functools import wraps
 import inspect
 import hashlib
+import json
+import os
+import sys
+import warnings
 from concurrent.futures import ThreadPoolExecutor, Future
 
-__version__ = '0.2.2'
+__version__ = '0.3.0'
 
-try:
-    import orjson
-    def __dumps(obj: Any) -> str:
-        return orjson.dumps(obj, default=str, option=orjson.OPT_SORT_KEYS).decode()
-
-except ImportError:
-    import json
-    def __dumps(obj: Any) -> str:
-        return json.dumps(obj, default=str, sort_keys=True)
+# A single key-schema version, folded into every computed key.  Bump whenever
+# the encoding of the key changes.
+KEY_SCHEMA_VERSION = 2
 
 
-def hash_file(file_path: Path) -> str:
-    """Generate a hash based on the content of a file."""
-    with open(file_path, 'rb') as f:
-        return hashlib.sha1(f.read()).hexdigest()
+# Backend-independent canonical hashing (stdlib json only, sha256)
+
+_CANON_HOOKS: dict[type, Callable[[Any], Any]] = {}
+
+def register_canonicalizer(tp: type, fn: Callable[[Any], Any]) -> None:
+    """Declare how a custom type reduces to a JSON-stable value for keying."""
+    _CANON_HOOKS[tp] = fn
+
+
+def _canonical(o: Any) -> Any:
+    """Reduce o to {dict, list, str, int, bool, None, canonical-float} only.
+
+    Deterministic and independent of the installed JSON backend. Unknown types
+    raise rather than silently str()-ing, because a silent fallback is how key
+    drift hides.
+    """
+    if o is None or isinstance(o, (bool, int, str)):
+        return o
+    if isinstance(o, float):
+        if o != o or o in (float("inf"), float("-inf")):
+            return {"__float__": repr(o)}
+        return format(o, ".17g")
+    if isinstance(o, Path):
+        return {"__file_sha256__": hash_file(o)}
+    if is_dataclass(o) and not isinstance(o, type):
+        return {
+            "__dc__": type(o).__qualname__,
+            "__v__": getattr(type(o), "__schema_version__", 0),
+            **{k: _canonical(getattr(o, k)) for k in o.__dataclass_fields__}
+        }
+    if isinstance(o, dict):
+        return {str(k): _canonical(o[k]) for k in sorted(o, key=str)}
+    if isinstance(o, (list, tuple)):
+        return [_canonical(x) for x in o]
+    for tp, fn in _CANON_HOOKS.items():
+        if isinstance(o, tp):
+            return _canonical(fn(o))
+    raise TypeError(
+        f"hash_obj cannot canonicalize {type(o)!r}. Register a reducer via "
+        f"register_canonicalizer(), or convert the value before hashing."
+    )
+
+
+# Streaming, memoized file hashing (sha256)
+
+_FILE_HASH_CACHE: dict[tuple, str] = {}
+
+def hash_file(file_path, chunk: int = 1 << 20, strict: bool = False) -> str:
+    """Streamed content hash, memoized on (path, size, mtime_ns).
+
+    Performance choice, not a security one: a file edited within mtime
+    granularity while preserving size would be missed. Acceptable for inputs
+    declared immutable; pass strict=True to always re-read.
+    """
+    p = Path(file_path).resolve()
+    st = p.stat()
+    key = (str(p), st.st_size, st.st_mtime_ns)
+    if not strict and key in _FILE_HASH_CACHE:
+        return _FILE_HASH_CACHE[key]
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            h.update(block)
+    digest = h.hexdigest()
+    _FILE_HASH_CACHE[key] = digest
+    return digest
 
 
 def hash_obj(obj: Any) -> str:
-    """Generate a hash from a given object."""
-    if isinstance(obj, Path):  # Special case: if it's a file, hash its contents
-        return hash_file(obj)
-    obj_json = __dumps(obj)
-    return hashlib.sha1(obj_json.encode()).hexdigest()
+    """Generate a sha256 hash from a given object using canonical form."""
+    payload = json.dumps(
+        _canonical(obj), sort_keys=True,
+        separators=(",", ":"), ensure_ascii=True
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def hash_dataclass_structure(cls):
-    """Generate a hash from the structure of a dataclass"""
-    return {
-        k: str(v.type) for k, v in cls.__dataclass_fields__.items()
-    }
+# Recursive, annotation-resolved structural signature
 
+def _stable_name(tp) -> str:
+    return getattr(tp, "__qualname__", None) or str(tp)
+
+
+def structural_signature(tp, _seen=None):
+    """Advisory recursive shape of a type; must never raise (falls back on error)."""
+    _seen = _seen or set()
+    if is_dataclass(tp):
+        if id(tp) in _seen:
+            return {"__ref__": _stable_name(tp)}
+        _seen = _seen | {id(tp)}
+        try:
+            hints = get_type_hints(tp)
+        except Exception:
+            hints = {k: f.type for k, f in tp.__dataclass_fields__.items()}
+        return {
+            "__dc__": _stable_name(tp),
+            "__v__": getattr(tp, "__schema_version__", 0),
+            "fields": {
+                k: structural_signature(hints.get(k, object), _seen)
+                for k in tp.__dataclass_fields__
+            }
+        }
+    origin = get_origin(tp)
+    if origin is not None:
+        return {
+            "__generic__": _stable_name(origin),
+            "args": [structural_signature(a, _seen) for a in get_args(tp)]
+        }
+    return {"__type__": _stable_name(tp)}
+
+
+# Advisory source fingerprint
+
+def _func_fingerprint(func) -> str:
+    """Best-effort content fingerprint of a function's own bytecode + constants.
+
+    Advisory: Not in the key, because not sufficient. Compared on cache hits
+    only, within the same interpreter version (co_code is version-specific), to
+    warn that a cached artifact came from a different implementation than the
+    current one.
+    """
+    c = func.__code__
+    return hashlib.sha256(c.co_code + repr(c.co_consts).encode()).hexdigest()
+
+
+# Atomic artifact writes
+
+def _serialize_artifact(serialize_fn, obj, path: Path):
+    """Write artifact to path.
+
+    Topological ordering guarantees that within a single pipeline execution, a
+    node is only read after all its dependencies have been fully written.
+    Cross-process atomicity (two pipelines writing the same artifact) is out of
+    scope for the core; callers that need it should implement temp-file +
+    os.replace inside their serializer.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialize_fn(obj, path)
+
+
+# ---------------------------------------------------------------------------
+# Node
+# ---------------------------------------------------------------------------
 
 @dataclass
 class Node:
     name         : str
     unique_id    : str
     cacheable    : bool
-    dependencies : List["Node"]
+    named_deps   : Dict[str, "Node"]
+    file_deps    : List["Node"]
     params       : Dict[str, Any]
     func         : Optional[Callable]
     return_type  : Any
-    serializer   : Optional[Callable[[Any, str, str], None]]
-    deserializer : Optional[Callable[[str, str], Any]]
+    serializer   : Optional[Callable]
+    deserializer : Optional[Callable]
     fpath        : Optional[Path]
     is_file      : bool
+    version      : str
+    fingerprint  : Optional[str]
 
 
-def _run_task(func, deps, params):
+# Bind dependencies by name, not by position
+
+def _bind_and_call(func, named_deps: dict, file_deps: list, params: dict):
+    """Resolve each parameter from, in order: a same-named dependency, a param,
+    then the next unconsumed file dependency. Removes positional misbinding."""
     sig = inspect.signature(func)
-    arguments = sig.parameters
+    has_var_pos = any(p.kind == p.VAR_POSITIONAL for p in sig.parameters.values())
+    has_var_kw = any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
 
-    arg_names           = []
-    var_positional_name = None
-    var_keyword_name    = None
+    file_iter = iter(file_deps)
+    call_kwargs = {}
+    consumed_params = set()
+    matched_deps = set()
 
-    for name, param in arguments.items():
-        if param.kind == inspect.Parameter.VAR_POSITIONAL:
-            var_positional_name = name
-        elif param.kind == inspect.Parameter.VAR_KEYWORD:
-            var_keyword_name = name
+    for pname, p in sig.parameters.items():
+        if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            continue
+        if pname in named_deps:
+            call_kwargs[pname] = named_deps[pname]
+            matched_deps.add(pname)
+        elif pname in params:
+            call_kwargs[pname] = params[pname]
+            consumed_params.add(pname)
         else:
-            arg_names.append(name)
+            try:
+                call_kwargs[pname] = next(file_iter)
+            except StopIteration:
+                if p.default is not inspect.Parameter.empty:
+                    pass
+                else:
+                    raise ValueError(f"{func.__name__}: no value for parameter {pname!r}")
 
-    # bind deps to named args if possible
-    bound_positional = []
-    bound_kwargs     = {}
-    dep_index        = 0
+    remaining_files = list(file_iter)
+    unmatched_deps = {k: v for k, v in named_deps.items() if k not in matched_deps}
 
-    for name in arg_names:
-        if dep_index < len(deps):
-            bound_positional.append(deps[dep_index])
-            dep_index += 1
-        elif name in params:
-            bound_kwargs[name] = params.pop(name)
+    positional_extra = []
+    if remaining_files:
+        if has_var_pos:
+            positional_extra.extend(remaining_files)
         else:
-            raise ValueError(f"Missing value for parameter '{name}'")
+            raise TypeError(f"{func.__name__}: unbound file-dependency value(s)")
 
-    # remaining deps go to *args (if it was provided)
-    extra_deps = deps[dep_index:]
-    extra_deps_to_kwargs = False
-
-    if extra_deps:
-        if var_positional_name:
-            bound_positional.extend(extra_deps)
-        elif var_keyword_name:
-            extra_deps_to_kwargs = True
+    if unmatched_deps:
+        if has_var_pos:
+            positional_extra.extend(unmatched_deps.values())
+        elif has_var_kw:
+            call_kwargs.update(unmatched_deps)
         else:
-            raise TypeError("Too many dependencies provided")
+            raise TypeError(
+                f"{func.__name__}: dependencies {sorted(unmatched_deps)} match no "
+                f"parameter. Target name must equal parameter name, or use the "
+                f"requires-dict form."
+            )
 
-    # remaining params go to **kwargs as well as remaining deps if no *args was
-    # provided.
-    if var_keyword_name:
-        bound_kwargs.update(params)
-        if extra_deps_to_kwargs:
-            # make sure not to overwrite another param
-            kw_var = 'args'
-            i = 0
-            while kw_var in params:
-                kw_var = 'args' + str(i)
-                i += 1
-            bound_kwargs[kw_var] = extra_deps
+    extra_params = {k: params[k] for k in params if k not in consumed_params}
+    if extra_params:
+        if has_var_kw:
+            call_kwargs.update(extra_params)
+        else:
+            raise TypeError(f"{func.__name__}: unexpected params {sorted(extra_params)}")
 
-    elif params:
-        raise TypeError(f"Unexpected parameters: {list(params)}")
-
-    return func(*bound_positional, **bound_kwargs)
-
+    if positional_extra:
+        return func(*positional_extra, **call_kwargs)
+    return func(**call_kwargs)
 
 
 def resolve_file_dep(name: str) -> Path:
@@ -147,114 +291,187 @@ def resolve_file_dep(name: str) -> Path:
     return Path(name[1:])
 
 
+# ---------------------------------------------------------------------------
+# DependencyManager
+# ---------------------------------------------------------------------------
+
 class DependencyManager:
 
-    def __init__(self, cache_dir = 'cache'):
+    def __init__(self, cache_dir='cache'):
         self.registry: Dict[str, Dict[str, Any]] = {}
         self.nodes = {}
         self.cache = {}
         self.cache_dir = Path(cache_dir)
 
+    # Single source of truth for artifact paths
+    def artifact_path(self, name, unique_id, ext=".npz") -> Path:
+        return self.cache_dir / f"{name}_{unique_id}{ext}"
+
     def target(self,
                provides           : Optional[str] = None,
-               requires           : Optional[List[str]] = None,
+               requires           : Optional[List[str] | Dict[str, str]] = None,
                params             : Dict[str, Any] | Literal['auto'] | None = None,
+               *,
+               version            : str = "0",
                strict_param_check : bool = False,
                param_source       : Optional[Any] = None,
                cacheable          : bool = True,
                return_type        : Any = None,
-               serializer         : Optional[Callable[[Any, str, str], None]] = None,
-               deserializer       : Optional[Callable[[str, str], Any]] = None):
+               serializer         : Optional[Callable] = None,
+               deserializer       : Optional[Callable] = None):
 
         def decorator(func):
-            name          = func.__name__ if provides is None else provides
+            name = func.__name__ if provides is None else provides
             if name in self.registry:
                 raise ValueError(f"Duplicate target '{name}'")
 
-            hints         = get_type_hints(func)
-            rtype         = return_type or hints.get('return', None)
-            signature     = inspect.signature(func)
+            hints     = get_type_hints(func)
+            rtype     = return_type or hints.get('return', None)
+            signature = inspect.signature(func)
 
             # auto determine params
             if params == 'auto':
-                params_dict = {k: getattr(param_source, k) for k in signature.parameters if hasattr(param_source, k)}
+                params_dict = {
+                    k: getattr(param_source, k)
+                    for k in signature.parameters
+                    if hasattr(param_source, k)
+                }
             else:
                 params_dict = params or {}
 
+            # strict_param_check must account for **kwargs
             if strict_param_check:
-                invalid_keys = set(params_dict) - set(signature.parameters)
-                if invalid_keys:
-                    raise TypeError(f"{name}: Unrecognized config keys: {invalid_keys}")
+                kinds = [p.kind for p in signature.parameters.values()]
+                has_var_kw = inspect.Parameter.VAR_KEYWORD in kinds
+                if not has_var_kw:
+                    invalid_keys = set(params_dict) - set(signature.parameters)
+                    if invalid_keys:
+                        raise TypeError(f"{name}: Unrecognized config keys: {sorted(invalid_keys)}")
 
-            requires_list = [param.name for param in signature.parameters.values() if param.kind not in [inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD]]
+            # Auto-derive requires, excluding params to avoid conflation
+            if requires is not None:
+                requires_resolved = requires
+                # detect overlap between auto params and explicit requires
+                if params == 'auto':
+                    req_names = set(requires if isinstance(requires, list) else requires.keys())
+                    overlap = set(params_dict) & req_names
+                    if overlap:
+                        raise TypeError(
+                            f"{name}: params='auto' inferred params {sorted(overlap)} "
+                            f"that overlap with requires. Use explicit params or adjust requires."
+                        )
+            else:
+                all_param_names = [
+                    p.name for p in signature.parameters.values()
+                    if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                ]
+                requires_resolved = [n for n in all_param_names if n not in params_dict]
+
             self.registry[name] = {
                 "func":         func,
                 "cacheable":    cacheable,
                 "return_type":  rtype,
                 "serializer":   serializer,
                 "deserializer": deserializer,
-                "param_names":  set(signature.parameters),
-                "requires":     requires if requires is not None else requires_list,
+                "requires":     requires_resolved,
                 "params":       params_dict,
+                "version":      version,
             }
 
             @wraps(func)
             def wrapper(*args, **kwargs):
                 return func(*args, **kwargs)
+
+            # Prevent silent bypass on direct call
+            wrapper._snek_target = name
             return wrapper
 
         return decorator
 
 
-    def build_graph(self, name, verbose=False) -> Node:
+    def build_graph(self, name, verbose=False, _stack=()) -> Node:
+        # Cycle detection
+        if name in _stack:
+            raise ValueError("Dependency cycle: " + " -> ".join([*_stack, name]))
+        _stack = (*_stack, name)
+
+        # targeted error for unregistered targets
         if name not in self.registry:
-            raise ValueError(f"Target {name} not known")
+            raise ValueError(
+                f"Target '{name}' not known. If '{name}' is a config parameter, "
+                f"pass requires=[...] explicitly or move it to params."
+            )
 
         info         = self.registry[name]
         func         = info['func']
         return_type  = info['return_type']
         dependencies = info['requires']
         params       = info['params']
-        serializer   = info["serializer"]
-        deserializer = info["deserializer"]
+        ser          = info["serializer"]
+        deser        = info["deserializer"]
         cacheable    = info["cacheable"]
-        if not serializer and hasattr(return_type, "serialize"):
-            serializer = lambda obj, name, unique_id: obj.serialize(name, unique_id)
-        if not deserializer and hasattr(return_type, "deserialize"):
-            deserializer = lambda name, unique_id: return_type.deserialize(name, unique_id)
+        ver          = info["version"]
 
-        # determine unique ID of this node given name and parent hashes
-        dep_nodes = []
-        parent_hashes = []
-        for dep in dependencies:
-            if isinstance(dep, str) and dep.startswith('@'):
-                fpath = resolve_file_dep(dep)
-                if not fpath.exists():
-                    raise FileNotFoundError(f"File dependency '{fpath}' not found!")
-                fhash = hash_file(fpath)
-                unique_id = "file_" + fhash
-                node = Node(dep[1:], "file_" + fhash, False, [], {}, None, None, None, None, fpath, True)
-                dep_nodes.append(node)
-                parent_hashes.append(fhash)
-            else:
-                subnode = self.build_graph(dep, verbose)
-                dep_nodes.append(subnode)
-                parent_hashes.append(subnode.unique_id)
+        # Manager owns serializer protocol -> auto-detect from return_type
+        if not ser and hasattr(return_type, "serialize"):
+            ser = lambda obj, path: obj.serialize(path)
+        if not deser and hasattr(return_type, "deserialize"):
+            # capture return_type in default arg to avoid late-binding
+            deser = lambda path, _rt=return_type: _rt.deserialize(path)
 
-        parent_hashes = ''.join(parent_hashes)
+        # Build dependency nodes
+        named_dep_nodes = {}
+        file_dep_nodes = []
+
+        if isinstance(dependencies, dict):
+            for param_name, target_name in dependencies.items():
+                if isinstance(target_name, str) and target_name.startswith('@'):
+                    fpath = resolve_file_dep(target_name)
+                    if not fpath.exists():
+                        raise FileNotFoundError(f"File dependency '{fpath}' not found!")
+                    fhash = hash_file(fpath)
+                    node = Node(target_name[1:], "file_" + fhash, False, {}, [], {},
+                                None, None, None, None, fpath, True, "0", None)
+                    named_dep_nodes[param_name] = node
+                else:
+                    subnode = self.build_graph(target_name, verbose, _stack)
+                    named_dep_nodes[param_name] = subnode
+        else:
+            for dep in dependencies:
+                if isinstance(dep, str) and dep.startswith('@'):
+                    fpath = resolve_file_dep(dep)
+                    if not fpath.exists():
+                        raise FileNotFoundError(f"File dependency '{fpath}' not found!")
+                    fhash = hash_file(fpath)
+                    node = Node(dep[1:], "file_" + fhash, False, {}, [], {},
+                                None, None, None, None, fpath, True, "0", None)
+                    file_dep_nodes.append(node)
+                else:
+                    subnode = self.build_graph(dep, verbose, _stack)
+                    named_dep_nodes[dep] = subnode
+
+        # Build hash input with version and order-invariant parent hashes
         hash_input = {
+            "key_schema":    KEY_SCHEMA_VERSION,
             "name":          name,
+            "version":       ver,
             "params":        params,
-            "parent_hashes": parent_hashes,
+            "parent_hashes": {
+                "named": {k: named_dep_nodes[k].unique_id for k in sorted(named_dep_nodes)},
+                "files": [n.unique_id for n in file_dep_nodes],
+            },
         }
+
+        # Structural signature for return types
         if hasattr(return_type, "structural_hash") and callable(getattr(return_type, "structural_hash")):
             hash_input["return_type"] = return_type.structural_hash()
         elif is_dataclass(return_type) or hasattr(return_type, '__dataclass_fields__'):
-            hash_input["return_type"] = hash_dataclass_structure(return_type)
-
+            hash_input["return_type"] = structural_signature(return_type)
 
         unique_id = hash_obj(hash_input)
-        cache_path = self.cache_dir / (unique_id + '.npz')
+
+        # Compute advisory fingerprint
+        fingerprint = _func_fingerprint(func) if func else None
 
         identifier = f"{name}_{unique_id}"
         if identifier in self.nodes:
@@ -263,29 +480,77 @@ class DependencyManager:
             node = self.nodes[identifier]
         else:
             if verbose:
-                print(f"build_graph: creating node '{name} ({unique_id})")
-            node = Node(name, unique_id, cacheable, dep_nodes, params, func, return_type, serializer, deserializer, cache_path, False)
+                print(f"build_graph: creating node '{name} ({unique_id})'")
+            node = Node(name, unique_id, cacheable, named_dep_nodes, file_dep_nodes,
+                        params, func, return_type, ser, deser, None, False, ver, fingerprint)
             self.nodes[identifier] = node
         return node
 
 
-    def _retrieve_from_cache(self, node, use_cache:bool, verbose:bool, indent: str):
-        # this function must not return None except if there is no value for the
-        # node in the cache.
+    def _store_fingerprint(self, node, path):
+        """Store advisory fingerprint alongside artifact."""
+        meta_path = path.with_suffix(path.suffix + '.meta')
+        meta = {"fingerprint": node.fingerprint, "python_version": sys.version}
+        try:
+            with open(meta_path, 'w') as f:
+                json.dump(meta, f)
+        except OSError:
+            pass
+
+    def _check_fingerprint(self, node, path):
+        """Warn if cached artifact came from a different implementation."""
+        if not node.fingerprint:
+            return
+        meta_path = path.with_suffix(path.suffix + '.meta')
+        if not meta_path.exists():
+            return
+        try:
+            with open(meta_path) as f:
+                meta = json.load(f)
+            if meta.get("python_version") == sys.version:
+                if meta.get("fingerprint") != node.fingerprint:
+                    warnings.warn(
+                        f"Cached artifact for '{node.name}' was produced by a "
+                        f"different implementation; bump its version or clear the cache"
+                    )
+        except (json.JSONDecodeError, OSError):
+            pass
+
+
+    def _retrieve_from_cache(self, node, use_cache: bool, verbose: bool, indent: str):
         if node.unique_id in self.cache:
             if verbose:
                 print(f"{indent}Using memory-cached '{node.name} ({node.unique_id})'")
             return self.cache[node.unique_id]
 
         if use_cache and node.cacheable and node.deserializer:
-            result = node.deserializer(node.name, node.unique_id)
+            path = self.artifact_path(node.name, node.unique_id)
+            result = node.deserializer(path)
             if result is not None:
                 if verbose:
-                    print(f"{indent}Loaded '{node.name} ({node.unique_id})' from cache using serializer")
+                    print(f"{indent}Loaded '{node.name} ({node.unique_id})' from cache")
                 self.cache[node.unique_id] = result
+                self._check_fingerprint(node, path)
                 return result
 
         return None
+
+
+    def _artifact_available(self, node, use_cache) -> bool:
+        """Check artifact existence without full deserialization when possible."""
+        if node.unique_id in self.cache:
+            return True
+        if use_cache and node.cacheable:
+            path = self.artifact_path(node.name, node.unique_id)
+            if path.exists():
+                return True
+            # Fallback for non-file backends (e.g. database): try deserialize
+            if node.deserializer:
+                result = node.deserializer(path)
+                if result is not None:
+                    self.cache[node.unique_id] = result
+                    return True
+        return False
 
 
     def resolve(self, node: Node, use_cache: bool = False, verbose: bool = False, indent: str = '') -> Any:
@@ -296,12 +561,15 @@ class DependencyManager:
         if result is not None:
             return result
 
-        resolved_deps = []
-        for dep in node.dependencies:
+        # Resolve named deps (by name) and file deps (positional)
+        named_deps_resolved = {}
+        for pname, dep in node.named_deps.items():
             if dep.is_file:
-                resolved_deps.append(dep.fpath)
+                named_deps_resolved[pname] = dep.fpath
             else:
-                resolved_deps.append(self.resolve(dep, use_cache, verbose, indent + '  '))
+                named_deps_resolved[pname] = self.resolve(dep, use_cache, verbose, indent + '  ')
+
+        file_deps_resolved = [dep.fpath for dep in node.file_deps]
 
         if not node.func:
             raise RuntimeError(f"No Callable for node '{node.name} ({node.unique_id})'")
@@ -309,18 +577,21 @@ class DependencyManager:
         if verbose:
             print(f"{indent}Running '{node.name} ({node.unique_id})'.")
 
-        result = _run_task(node.func, resolved_deps, node.params.copy())
+        result = _bind_and_call(node.func, named_deps_resolved, file_deps_resolved, node.params.copy())
         self.cache[node.unique_id] = result
+
         if use_cache and node.cacheable and node.serializer:
-            node.serializer(result, node.name, node.unique_id)
+            path = self.artifact_path(node.name, node.unique_id)
+            _serialize_artifact(node.serializer, result, path)
+            self._store_fingerprint(node, path)
 
         return result
 
 
     def find_dirty_nodes_toposorted(self, node: Node, use_cache: bool) -> list[Node]:
-        visited      = set()
-        topo_sorted  = []
-        dirty_cache  = {}
+        visited     = set()
+        topo_sorted = []
+        dirty_cache = {}
 
         def dfs(n: Node) -> bool:
             if n.unique_id in visited:
@@ -331,28 +602,18 @@ class DependencyManager:
                 dirty_cache[n.unique_id] = False
                 return False
 
-            if n.unique_id in self.cache:
+            # existence-probe dirty check
+            if self._artifact_available(n, use_cache):
                 dirty_cache[n.unique_id] = False
                 return False
 
-            if use_cache and n.cacheable and n.deserializer:
-                obj = n.deserializer(n.name, n.unique_id)
-                if obj is not None:
-                    self.cache[n.unique_id] = obj
-                    dirty_cache[n.unique_id] = False
-                    return False
-
-            # check dependencies recursively
             any_dep_dirty = False
-            for dep in n.dependencies:
+            all_deps = list(n.named_deps.values()) + n.file_deps
+            for dep in all_deps:
                 if dfs(dep):
                     any_dep_dirty = True
 
-            # This node is dirty either because children are or it itself needs
-            # compute (it's not in the memory cache and deserialization didn't
-            # succeed either)
-            is_dirty = True if (n.func is not None) else False
-            is_dirty = is_dirty or any_dep_dirty
+            is_dirty = (n.func is not None) or any_dep_dirty
             if is_dirty:
                 topo_sorted.append(n)
 
@@ -365,43 +626,55 @@ class DependencyManager:
 
     def resolve_parallel(self, node: Node, use_cache: bool = True, verbose: bool = False):
         dirty_nodes = self.find_dirty_nodes_toposorted(node, use_cache)
+
+        # use 'is not None' instead of truthiness
         if not dirty_nodes:
-            if obj := self._retrieve_from_cache(node, use_cache, verbose, ""):
+            obj = self._retrieve_from_cache(node, use_cache, verbose, "")
+            if obj is not None:
                 return obj
             dirty_nodes.append(node)
+
         dirty_ids = {n.unique_id for n in dirty_nodes}
 
-        def make_wrapper(n, resolved_deps):
+        def make_wrapper(n, resolved_named, resolved_files):
             def wrapper():
-                deps = [f.result() if isinstance(f, Future) else f for f in resolved_deps]
-                result = _run_task(n.func, deps, n.params.copy())
+                named = {k: (v.result() if isinstance(v, Future) else v) for k, v in resolved_named.items()}
+                files = [f.result() if isinstance(f, Future) else f for f in resolved_files]
+                result = _bind_and_call(n.func, named, files, n.params.copy())
                 self.cache[n.unique_id] = result
                 if use_cache and n.cacheable and n.serializer:
-                    n.serializer(result, n.name, n.unique_id)
+                    path = self.artifact_path(n.name, n.unique_id)
+                    _serialize_artifact(n.serializer, result, path)
+                    self._store_fingerprint(n, path)
                 return result
             return wrapper
 
         futures: dict[str, Future] = {}
         with ThreadPoolExecutor() as executor:
             for n in dirty_nodes:
-                resolved_deps = []
-                for dep in n.dependencies:
+                resolved_named = {}
+                resolved_files = []
+
+                for pname, dep in n.named_deps.items():
                     if dep.is_file:
-                        resolved_deps.append(dep.fpath)
+                        resolved_named[pname] = dep.fpath
                     elif dep.unique_id not in dirty_ids:
                         obj = self._retrieve_from_cache(dep, use_cache, verbose, "")
-                        resolved_deps.append(obj)
+                        resolved_named[pname] = obj
                     else:
-                        resolved_deps.append(futures[dep.unique_id])
+                        resolved_named[pname] = futures[dep.unique_id]
 
-                futures[n.unique_id] = executor.submit(make_wrapper(n, resolved_deps))
+                for dep in n.file_deps:
+                    resolved_files.append(dep.fpath)
+
+                futures[n.unique_id] = executor.submit(make_wrapper(n, resolved_named, resolved_files))
 
             final_result = futures[node.unique_id].result()
             return final_result
 
 
     def make(self, name, verbose: bool = False, use_cache: bool = True, parallel: bool = False):
-        node   = self.build_graph(name, verbose)
+        node = self.build_graph(name, verbose)
         if not parallel:
             result = self.resolve(node, use_cache, verbose)
         else:

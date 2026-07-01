@@ -31,15 +31,13 @@ class Configuration:
 
 
 class Serializable:
-    def serialize(self, name: str, unique_id: str):
-        fpath = Path('cache') / (name + "_" + unique_id + ".npz")
-        dataclass_to_npz(self, fpath)
+    def serialize(self, path: Path):
+        dataclass_to_npz(self, path)
 
     @classmethod
-    def deserialize(cls, name: str, unique_id: str):
-        fpath = Path('cache') / (name + "_" + unique_id + ".npz")
-        if fpath.exists():
-            return npz_to_dataclass(cls, fpath)
+    def deserialize(cls, path: Path):
+        if path.exists():
+            return npz_to_dataclass(cls, path)
         return None
 
 

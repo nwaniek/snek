@@ -2,7 +2,7 @@
 #
 # MIT License
 #
-# Copyright (c) 2025 Nicolai Waniek <n@rochus.net>
+# Copyright (c) 2025-2026 Nicolai Waniek <n@rochus.net>
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -23,7 +23,7 @@
 # SOFTWARE.
 #
 
-__version__ = "0.1.6"
+__version__ = "0.2.10"
 
 import sys
 import configparser
@@ -31,8 +31,9 @@ import argparse
 import types
 import copy
 from pathlib import Path
+from enum import Enum
 from dataclasses import fields, is_dataclass, MISSING, Field
-from typing import TypeVar, Any, Type, List, Literal, Union, Tuple, get_origin, get_args, Callable
+from typing import TypeVar, Any, Type, List, Literal, Union, Tuple, get_origin, get_args, Callable, Optional
 
 if sys.version_info < (3, 10):
     UnionType = None
@@ -56,6 +57,10 @@ import numpy as np
 def make_json_serializable(obj):
     if isinstance(obj, Path):
         return str(obj)
+    elif isinstance(obj, np.ndarray):
+        # Represent arrays by shape, dtype, and a hash of the bytes
+        h = hashlib.sha1(obj.view(np.uint8)).hexdigest()
+        return {"__ndarray__": True, "shape": obj.shape, "dtype": str(obj.dtype), "hash": h}
     elif isinstance(obj, dict):
         return {k: make_json_serializable(v) for k, v in obj.items()}
     elif isinstance(obj, list):
@@ -149,23 +154,29 @@ def __asdict(obj: Any, field_filter: Callable[[Field], bool]) -> Any:
         return copy.deepcopy(obj)
 
 
-def dataclass_to_hash(obj: object, method: str = "sha1", field_filter: Callable[[Field], bool] = lambda _: True) -> str:
+
+def dict_to_hash(d, method: str = "sha1") -> str:
+    # Convert to a JSON string with sorted keys for consistency
+    c = make_json_serializable(d)
+    c = __dumps(c)
+
+    # Compute the hash
+    hash_func = getattr(hashlib, method)
+    return hash_func(c.encode("utf-8")).hexdigest()
+
+
+def dataclass_to_hash(obj: object, method: str = "sha1", field_filter: Callable[[Field], bool] = lambda _: True, extra: Optional[dict] = None) -> str:
     if not is_dataclass(obj):
         raise TypeError("compute_hash can only be used with dataclass instances")
 
     # Convert to a serializable dictionary
     config_dict = __asdict(obj, field_filter)
-    config_dict = make_json_serializable(config_dict)
-
-    # Convert to a JSON string with sorted keys for consistency
-    config_json = __dumps(config_dict)
-
-    # Compute the hash
-    hash_func = getattr(hashlib, method)
-    return hash_func(config_json.encode("utf-8")).hexdigest()
+    if extra:
+        config_dict.update(extra)
+    return dict_to_hash(config_dict, method)
 
 
-def dataclass_to_npz(instance: Any, filename: Path):
+def dataclass_to_npz(instance: Any, filename: Path | str):
     """
     Saves a dataclass instance to a .npz file.
 
@@ -174,42 +185,77 @@ def dataclass_to_npz(instance: Any, filename: Path):
     - NumPy arrays
     - Lists of NumPy arrays
     - Dictionaries of NumPy arrays
+    - Nested dataclasses
 
     Parameters:
         instance (dataclass): Instance of a dataclass to save.
         filename (Path): Path to save the file.
     """
+    if isinstance(filename, str):
+        filename = Path(filename)
+
     data_dict = {}
 
-    for field in fields(instance):
-        value = getattr(instance, field.name)
+    # need to determine if this is a dataclass or just a passed in standard type
+    is_dc = is_dataclass(instance)
+    if not is_dc:
+        data_dict["__ROOT_TYPE_ONLY__"] = True
 
-        if value is None:
-            data_dict[f"{field.name}_is_none"] = True
-            continue
+    def _collect(obj, prefix=""):
+        if obj is None:
+            data_dict[f"{prefix}_is_none"] = True
+            return
+        else:
+            data_dict[f"{prefix}_is_none"] = False
 
-        data_dict[f"{field.name}_is_none"] = False
+        if is_dataclass(obj):
+            for f in fields(obj):
+                value = getattr(obj, f.name)
+                key = f"{prefix}.{f.name}" if prefix else f.name
+                _collect(value, key)
 
-        if isinstance(value, list) and all(isinstance(x, np.ndarray) for x in value):
-            # Handle list of NumPy arrays
-            data_dict[f"{field.name}_len"] = len(value)
-            for i, arr in enumerate(value):
-                data_dict[f"{field.name}_{i}"] = arr
+        elif isinstance(obj, list):
+            data_dict[f"{prefix}_len"] = len(obj)
+            data_dict[f"{prefix}_type"] = "list"
+            for i, item in enumerate(obj):
+                _collect(item, f"{prefix}_{i}")
 
-        elif isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, np.ndarray) for k, v in value.items()):
-            # Handle dictionary of NumPy arrays
-            data_dict[f"{field.name}_keys"] = np.array(list(value.keys()), dtype="U")  # Save keys as an array
-            for key, arr in value.items():
-                data_dict[f"{field.name}_{key}"] = arr
+        elif isinstance(obj, dict):
+            data_dict[f"{prefix}_len"]  = len(obj)
+            data_dict[f"{prefix}_type"] = "dict"
+            for i, (k, v) in enumerate(obj.items()):
+                _collect(k, f"{prefix}_{i}_key")
+                _collect(v, f"{prefix}_{i}_value")
+
+        elif isinstance(obj, tuple):
+            data_dict[f"{prefix}_len"]  = len(obj)
+            data_dict[f"{prefix}_type"] = "tuple"  # remember it's a tuple
+            for i, item in enumerate(obj):
+                _collect(item, f"{prefix}_{i}")
+
+        elif isinstance(obj, Enum):
+            data_dict[prefix] = np.array(obj.value)
+
+        elif isinstance(obj, (int, float, str, bool)):
+            data_dict[prefix] = np.array(obj)
+
+        elif isinstance(obj, np.ndarray):
+            data_dict[prefix] = obj
+
+        elif isinstance(obj, np.generic):
+            data_dict[prefix] = np.array(obj)
 
         else:
-            # Scalars or direct NumPy arrays
-            data_dict[field.name] = np.array(value) if isinstance(value, (int, str, float)) else value
+            raise TypeError(f"Unsupported type {type(obj)} at {prefix}")
+
+    _collect(instance, prefix="" if is_dc else "__root__")
+    if hasattr(instance, "VERSION"):
+        data_dict['__SCHEMA_VERSION__'] = np.array(instance.VERSION)
 
     np.savez_compressed(filename, **data_dict)
 
 
-def npz_to_dataclass(cls: Type[T], filename: Path) -> T:
+def npz_to_dataclass(cls: Type[T], filename: Path | str) -> T:
     """
     Loads a dataclass instance from a .npz file.
 
@@ -226,29 +272,79 @@ def npz_to_dataclass(cls: Type[T], filename: Path) -> T:
     Returns:
         T: Instance of the dataclass.
     """
+    if isinstance(filename, str):
+        filename = Path(filename)
     npzfile = np.load(filename, allow_pickle=False)
-    init_args = {}
 
-    for field in fields(cls):
-        if npzfile.get(f"{field.name}_is_none", False):
-            init_args[field.name] = None
-            continue
+    # need to check if this npz contains a 'raw type'
+    is_raw = "__ROOT_TYPE_ONLY__" in npzfile
+    prefix = "__root__" if is_raw else ""
 
-        if f"{field.name}_len" in npzfile:
-            # Load list of NumPy arrays
-            length = int(npzfile[f"{field.name}_len"])
-            init_args[field.name] = [npzfile[f"{field.name}_{i}"] for i in range(length)]
+    def _reconstruct(tp, prefix="") -> Any:
 
-        elif f"{field.name}_keys" in npzfile:
-            # Load dictionary of NumPy arrays
-            keys = npzfile[f"{field.name}_keys"]
-            init_args[field.name] = {key: npzfile[f"{field.name}_{key}"] for key in keys}
+        if npzfile.get(f"{prefix}_is_none", False):
+            return None
 
-        else:
-            # Load scalars or direct NumPy arrays
-            init_args[field.name] = npzfile[field.name].item() if field.type in {int, str, float} else npzfile[field.name]
+        # Handle Generic Aliases like Result[np.ndarray]
+        origin = get_origin(tp)
+        actual_layout = origin if origin else tp
 
-    return cls(**init_args)
+        if is_dataclass(actual_layout):
+            kwargs = {}
+            for f in fields(actual_layout):
+                sub_prefix = f"{prefix}.{f.name}" if prefix else f.name
+                kwargs[f.name] = _reconstruct(f.type, sub_prefix)
+            return actual_layout(**kwargs)
+
+        # Handle dicts and lists
+        if f"{prefix}_len" in npzfile:
+            length = int(npzfile[f"{prefix}_len"])
+
+            # dict
+            if hasattr(tp, "__origin__") and tp.__origin__ is dict:
+                value_type = getattr(tp, "__args__", [object, object])[1]
+                result = {}
+                length = int(npzfile[f"{prefix}_len"])
+                for i in range(length):
+                    key         = _reconstruct(object, f"{prefix}_{i}_key")
+                    value       = _reconstruct(value_type, f"{prefix}_{i}_value")
+                    result[key] = value
+                return result
+
+            # list or tuple
+            else:
+                typ          = npzfile.get(f"{prefix}_type", "list")
+                element_type = getattr(tp, "__args__", [object])[0] if hasattr(tp, "__args__") else object
+                items        = [_reconstruct(element_type, f"{prefix}_{i}") for i in range(length)]
+                if typ == 'tuple':
+                    return tuple(items)
+                else:
+                    return items
+
+        # Handle arrays and scalars
+        if prefix in npzfile:
+            arr = npzfile[prefix]
+            if isinstance(tp, type) and issubclass(tp, Enum):
+                val = arr.item() if arr.shape == () else arr
+                return tp(val)
+
+            if arr.shape == ():
+                # Try to respect the declared field type
+                if tp in {int, float, str, bool}:
+                    return tp(arr.item())
+                elif hasattr(tp, "dtype") and np.issubdtype(tp, np.generic):
+                    # This means tp is something like np.float32, np.int64, etc.
+                    return tp(arr)
+                elif arr.dtype.kind in {"i", "f", "U", "b"}:
+                    # default fallback: return python scalar
+                    return arr.item()
+                else:
+                    return arr  # some other 0D thing (e.g. object dtype)
+            return arr
+
+        return None
+
+    return _reconstruct(cls, prefix)
 
 
 def try_cast_value(value: str, to_type) -> tuple[Any, bool]:
@@ -280,8 +376,15 @@ def cast_value(value: str, to_type):
                 return casted
         raise ValueError(f"Cannot cast '{value}' to any type in {to_type}")
 
+    if origin is Literal:
+        if value not in args:
+            raise ValueError(f"Value {value!r} not in allowed literals {args}")
+        return value
+
     if origin in (list, List):
         inner_type = args[0] if args else str
+        if value.strip() == '':
+            return []
         return [cast_value(v.strip(), inner_type) for v in value.split(",")]
 
     casted, success = try_cast_value(value, to_type)

@@ -6,13 +6,20 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from snek import DependencyManager
 from dataclasses import dataclass, field, asdict, make_dataclass, fields
+from pathlib import Path
 
 import tinysql
 
 
-def _serialize(self, _: str, unique_id: str):
+def _unique_id_from_path(path: Path) -> str:
+    """Extract unique_id from artifact path (last 64 hex chars of stem)."""
+    return path.stem[-64:]
+
+
+def _serialize(self, path: Path):
     if not hasattr(self, '_tinysql_proxy_class'):
         raise RuntimeError("Class not decorated with extended_db_table")
+    unique_id = _unique_id_from_path(path)
     proxy_cls = self._tinysql_proxy_class
     tspec     = self._tinysql_proxy_spec
     context   = proxy_cls._tinysql_context
@@ -23,9 +30,10 @@ def _serialize(self, _: str, unique_id: str):
 
 
 @classmethod
-def _deserialize(cls, _: str, unique_id: str):
+def _deserialize(cls, path: Path):
     if not hasattr(cls, '_tinysql_proxy_class'):
         raise RuntimeError("Class not decorated with extended_db_table")
+    unique_id = _unique_id_from_path(path)
     proxy_cls = cls._tinysql_proxy_class
     context   = proxy_cls._tinysql_context
 
